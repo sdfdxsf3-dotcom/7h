@@ -1,0 +1,252 @@
+-- config logic (local file SaveManager)
+local SaveManager = {}
+do
+	local HttpService = game:GetService("HttpService")
+	local hasFS = (type(writefile) == "function") and (type(readfile) == "function") and (type(isfile) == "function")
+
+	SaveManager.Folder = "JewUILib"
+	SaveManager.CurrentlySelected = nil
+	SaveManager.ConfigList = {}
+
+	local function ensureFolder(path)
+		if not hasFS or type(makefolder) ~= "function" or type(isfolder) ~= "function" then return end
+		local acc = ""
+		for seg in path:gmatch("[^/\\]+") do
+			acc = (acc == "") and seg or (acc .. "/" .. seg)
+			if not isfolder(acc) then pcall(makefolder, acc) end
+		end
+	end
+
+	function SaveManager:GetPath(name)
+		return self.Folder .. "/" .. name .. ".json"
+	end
+
+	function SaveManager:RefreshList()
+		self.ConfigList = {}
+		if not hasFS then return end
+		if type(isfolder) == "function" and not isfolder(self.Folder) then return end
+		if type(listfiles) ~= "function" then return end
+		local ok, files = pcall(listfiles, self.Folder)
+		if not ok then return end
+		for _, full in ipairs(files) do
+			local name = full:match("([^/\\]+)%.json$")
+			if name then table.insert(self.ConfigList, name) end
+		end
+		table.sort(self.ConfigList)
+	end
+
+	function SaveManager:Save(name, data)
+		if not hasFS then return false, "Executor does not support file I/O" end
+		if not name or name == "" then return false, "No config name" end
+		ensureFolder(self.Folder)
+		local ok, err = pcall(function()
+			writefile(self:GetPath(name), HttpService:JSONEncode(data))
+		end)
+		if not ok then return false, tostring(err) end
+		self.CurrentlySelected = name
+		return true
+	end
+
+	function SaveManager:Load(name)
+		if not hasFS then return false, "Executor does not support file I/O" end
+		if not name or name == "" then return false, "No config selected" end
+		local path = self:GetPath(name)
+		if not isfile(path) then return false, "Config does not exist" end
+		local ok, content = pcall(readfile, path)
+		if not ok then return false, tostring(content) end
+		local decodeOk, data = pcall(HttpService.JSONDecode, HttpService, content)
+		if not decodeOk then return false, tostring(data) end
+		self.CurrentlySelected = name
+		return true, data
+	end
+
+	function SaveManager:Delete(name)
+		if not hasFS then return false, "Executor does not support file I/O" end
+		if not name or name == "" then return false, "No config selected" end
+		local path = self:GetPath(name)
+		if not isfile(path) then return false, "Config does not exist" end
+		if type(delfile) == "function" then pcall(delfile, path) end
+		if self.CurrentlySelected == name then self.CurrentlySelected = nil end
+		return true
+	end
+
+	function SaveManager:SetAutoload(name)
+		if not hasFS then return false, "Executor does not support file I/O" end
+		ensureFolder(self.Folder)
+		pcall(function() writefile(self.Folder .. "/autoload.txt", name or "") end)
+		return true
+	end
+
+	function SaveManager:GetAutoload()
+		if not hasFS then return nil end
+		local path = self.Folder .. "/autoload.txt"
+		if not isfile(path) then return nil end
+		local ok, name = pcall(readfile, path)
+		if not ok or not name or name == "" then return nil end
+		return name
+	end
+end
+
+task.spawn(function()
+	while not loaded do task.wait(0.1) end
+
+	local names, index = {}, 0
+	local selected = configButtons["Selected: none"]
+
+	local function show()
+		local name = names[index]
+		local auto = SaveManager:GetAutoload()
+		selected.Text = "Selected: " .. (name or "none") .. (name and name == auto and " (auto)" or "")
+	end
+
+	local function refresh(keep)
+		SaveManager:RefreshList()
+		names = SaveManager.ConfigList
+		index = table.find(names, keep) or math.min(1, #names)
+		show()
+	end
+
+	local function snapshot()
+		local data = {key = menuKey.Name, size = userSize, width = main.Size.X.Offset, height = main.Size.Y.Offset,
+			colors = {}, toggles = {}, options = {}}
+		for key, color in C do data.colors[key] = color:ToHex() end
+		for name, toggle in toggles do data.toggles[name] = toggle.get() end
+		for name, option in options do data.options[name] = option.get() end
+		return data
+	end
+
+	local function restore(data)
+		if not data then return end
+		if data.key then
+			local k = Enum.KeyCode[data.key]
+			if k then
+				menuKey = k
+				keyButton.Text = "Menu key: " .. menuKey.Name
+			end
+		end
+		if data.size then
+			userSize = data.size
+			tween(scale, {Scale = fit * userSize})
+		end
+		if data.width and data.height then
+			main.Size = UDim2.fromOffset(data.width, data.height)
+		end
+		if data.colors then
+			for key, hexColor in data.colors do
+				local ok, color = pcall(Color3.fromHex, hexColor)
+				if ok and color then apply(key, color) end
+			end
+		end
+		if data.toggles then
+			for name, value in data.toggles do
+				local t = toggles[name]
+				if t and t.get() ~= value then
+					local ok = pcall(t.set, value)
+					if not ok then warn("Failed restoring toggle: " .. name) end
+				end
+			end
+		end
+		if data.options then
+			for name, value in data.options do
+				local o = options[name]
+				if o then
+					local ok = pcall(o.set, value)
+					if not ok then warn("Failed restoring option: " .. name) end
+				end
+			end
+		end
+		hue, sat, val = C[targets[target][2]]:ToHSV()
+		showColor()
+	end
+
+	local working = false
+	local function action(buttonName, fn)
+		configButtons[buttonName].Activated:Connect(function()
+			if working then return end
+			working = true
+			task.spawn(function()
+				fn()
+				task.wait(0.15)
+				working = false
+			end)
+		end)
+	end
+
+	selected.Activated:Connect(function()
+		if #names > 0 then index = index % #names + 1 end
+		show()
+	end)
+
+	action("Create config", function()
+		local name = nameInput.Text
+		if name == "" then name = SaveManager.CurrentlySelected end
+		if not name or name == "" then
+			Notify("Config", "Enter a config name first", 3)
+			return
+		end
+		local ok, err = SaveManager:Save(name, snapshot())
+		if ok then
+			Notify("Config", "Created " .. name, 3)
+			refresh(name)
+		else
+			Notify("Config", tostring(err), 3)
+		end
+	end)
+
+	action("Overwrite config", function()
+		local name = names[index]
+		if not name then Notify("Config", "No config selected", 3) return end
+		local ok, err = SaveManager:Save(name, snapshot())
+		Notify("Config", ok and ("Overwrote " .. name) or tostring(err), 3)
+	end)
+
+	action("Delete config", function()
+		local name = names[index]
+		if not name then Notify("Config", "No config selected", 3) return end
+		local ok, err = SaveManager:Delete(name)
+		Notify("Config", ok and ("Deleted " .. name) or tostring(err), 3)
+		if ok then refresh() end
+	end)
+
+	action("Set auto load", function()
+		local name = names[index]
+		if not name then Notify("Config", "No config selected", 3) return end
+		SaveManager:SetAutoload(name)
+		Notify("Config", "Auto load set to " .. name, 3)
+		show()
+	end)
+
+	action("Remove auto load", function()
+		SaveManager:SetAutoload("")
+		Notify("Config", "Auto load removed", 3)
+		show()
+	end)
+
+	action("Load config", function()
+		local name = names[index]
+		if not name then Notify("Config", "No config selected", 3) return end
+		local ok, data = SaveManager:Load(name)
+		if ok and data then
+			restore(data)
+			Notify("Config", "Loaded " .. name, 3)
+			show()
+		else
+			Notify("Config", tostring(data), 3)
+		end
+	end)
+
+	refresh()
+
+	local auto = SaveManager:GetAutoload()
+	if auto then
+		task.wait(0.2)
+		local ok, data = SaveManager:Load(auto)
+		if ok and data then
+			restore(data)
+			local autoIdx = table.find(names, auto)
+			if autoIdx then index = autoIdx end
+			show()
+			Notify("Config", "Auto loaded " .. auto, 3)
+		end
+	end
+end)
